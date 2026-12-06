@@ -6,7 +6,8 @@
 // docs/vrampill2.md for the case and the measurements.
 //
 // That cell is a retention fault: it holds a 1 for a few ms, then reads 0. Read back at once it passes; after
-// 30 ms or more it fails every time. Two things follow, both easy to get wrong:
+// 30 ms or more it fails on every pass that stores a 1 there, on a warm card (how often it shows also depends on
+// temperature, see known-location mode below). Two things follow, both easy to get wrong:
 // - The search waits --dwell-ms (50) between filling the card and checking it. Without that, a word waits only as
 //   long as a pass takes (~31 ms on a 3090) and a cell on the edge passes some of the time.
 // - The held pieces fit in L2 (6 MiB on a 3090). A re-check that fills and reads them back is served from the
@@ -28,11 +29,33 @@
 //   32 passes of alternating ones and zeros, pushed out of L2 to DRAM before each read. A re-check with no
 //   error at all is a warning.
 //
+// Known-location mode (2026-11-19): after a power-off the fault can take minutes of load to show (once zero
+// errors for the first ~143 s; constant at 64 C), so a short boot-time search on a card that was powered off finds
+// nothing and the quarantine never starts. But every search that did find it (5 of 5 boots) found it at the same
+// piece index, offset and bit, with the same boot layout (the same number of pieces allocated). Allocation is one
+// cuMemCreate per piece, in order, on an otherwise empty card, so that layout puts the same physical memory behind
+// each piece index every boot.
+// - --known-piece N (repeatable) holds piece N plus --known-margin neighbours on each side (default 1) without
+//   needing to see the fault. --known-total M is the layout check: the known pieces are only trusted if this run
+//   allocated exactly M pieces. Otherwise the search runs as normal and, if it finds nothing, exits 7 (layout
+//   mismatch; systemd retries) instead of guessing.
+// - The usual short search still runs. A fault inside a known piece is logged CONFIRMED; a fault anywhere else is
+//   held too, with a warning, since it means the layout assumption no longer holds.
+// - A known piece that did not show the fault (expected on a cold card) does not trigger the "fd hold not
+//   trusted" restart, and a later re-check that sees nothing only raises the critical alarm if the fault had been
+//   reproduced at some point in this run. Before that it is a plain warning: a cold card proves nothing.
+// - A driver update could change the layout. The first warm re-check (SIGUSR1) after one should be watched.
+// - A running system (other processes or persistence mode holding a little memory) allocates a few pieces fewer
+//   (7 fewer, 13 MiB, on the 3090), and a search there found the same bit at the same offset inside its piece, 8
+//   pieces lower. So --known-piece N@M names one piece per layout, e.g. --known-piece P1@M1 --known-piece P2@M2,
+//   and only the one matching this run is used.
+//
 // Build: make vrampill2   (or: nvcc -O3 -arch=sm_86 -o vrampill2 src/vrampill2.cu -lcuda)
 //
 // Exit codes: 0 active, 2 CUDA error, 3 insufficient VRAM, 4 no fault found (NOT a pass), 5 too many bad pieces,
 //             6 no GPU with the --uuid given (nothing touched; tells systemd READY first, so a unit with
-//               SuccessExitStatus=6 just goes inactive).
+//               SuccessExitStatus=6 just goes inactive),
+//             7 known-location mode: no known piece matches this run's layout and the search found nothing (retry).
 
 #include <cstddef>
 #include <cstdio>
@@ -158,8 +181,10 @@ static void sd_notify_msg(const char* msg)
 // Re-open the pieces held by file descriptor in a fresh context and count errors in them, with the same L2
 // push-out and delay as the context-mode watchdog. Proves that the descriptors still reference the defective
 // memory after the original context is gone. Costs a CUDA context (~130 MiB on a 3090) for about a second.
+// Stops at the first pass that shows an error (one is all either caller needs), so the held pieces are written
+// and read no more often than it takes to see the fault; `passes` is only the ceiling. *ran = passes run.
 static int fd_verify_body(int dev, const int* fds, int nfd, size_t gran, int blocks, int threads,
-                          size_t scr_elems, int delay_ms, int passes, unsigned int* errs)
+                          size_t scr_elems, int delay_ms, int passes, unsigned int* errs, int* ran)
 {
     CK(cudaSetDevice(dev));
     CK(cudaDeviceSetLimit(cudaLimitStackSize, 0));
@@ -195,8 +220,10 @@ static int fd_verify_body(int dev, const int* fds, int nfd, size_t gran, int blo
         CK(cudaDeviceSynchronize());
         if (delay_ms > 0) usleep((useconds_t)delay_ms * 1000);
         kverify<<<blocks, threads>>>(d, n, 0, pat, 0, d_err);
+        *ran = it + 1;
+        CK(cudaMemcpy(errs, d_err, sizeof(unsigned int), cudaMemcpyDeviceToHost));   // waits for kverify
+        if (*errs) break;
     }
-    CK(cudaMemcpy(errs, d_err, sizeof(unsigned int), cudaMemcpyDeviceToHost));
     CU(cuMemUnmap(va, nfd * gran));
     CU(cuMemAddressFree(va, nfd * gran));
     return 0;
@@ -204,10 +231,11 @@ static int fd_verify_body(int dev, const int* fds, int nfd, size_t gran, int blo
 
 // Returns 0 if the check ran (errors in *errs), nonzero if it could not run. Never leaves a context behind.
 static int fd_verify(int dev, const int* fds, int nfd, size_t gran, int blocks, int threads,
-                     size_t scr_elems, int delay_ms, int passes, unsigned int* errs)
+                     size_t scr_elems, int delay_ms, int passes, unsigned int* errs, int* ran)
 {
     *errs = 0;
-    int rc = fd_verify_body(dev, fds, nfd, gran, blocks, threads, scr_elems, delay_ms, passes, errs);
+    *ran = 0;
+    int rc = fd_verify_body(dev, fds, nfd, gran, blocks, threads, scr_elems, delay_ms, passes, errs, ran);
     cudaDeviceReset();
     return rc;
 }
@@ -239,6 +267,12 @@ int main(int argc, char** argv)
     int    allow_clean  = 0;
     const char* ready_file = NULL;
     const char* alert_cmd  = NULL;   // run (via sh) when a re-check says the quarantine no longer holds
+    const int   KNOWN_MAX   = 8;
+    long        known_piece[KNOWN_MAX];
+    size_t      known_layout[KNOWN_MAX];  // N@M form: piece N only applies to a run that allocated M pieces (0 = none given)
+    int         nknown      = 0;
+    size_t      known_total = 0;     // layout check for plain --known-piece N: pieces this run must allocate
+    int         known_margin = 1;    // neighbours held on each side of a known piece
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--device") && i + 1 < argc) dev = atoi(argv[++i]);
@@ -263,6 +297,28 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--allow-clean")) allow_clean = 1;
         else if (!strcmp(argv[i], "--ready-file") && i + 1 < argc) ready_file = argv[++i];
         else if (!strcmp(argv[i], "--alert-cmd") && i + 1 < argc) alert_cmd = argv[++i];
+        else if (!strcmp(argv[i], "--known-piece") && i + 1 < argc) {
+            if (nknown >= KNOWN_MAX) { printf("at most %d --known-piece values\n", KNOWN_MAX); return 1; }
+            const char* s = argv[++i];
+            char* end = NULL;
+            long v = strtol(s, &end, 10);
+            int bad = (end == s || v < 0 || *s == '-' || *s == '+' || *s == ' ');
+            size_t lay = 0;
+            if (!bad && *end == '@') {                      // N@M: piece N, valid only with an M-piece layout
+                const char* t = end + 1;
+                char* end2 = NULL;
+                unsigned long long m = strtoull(t, &end2, 10);
+                if (end2 == t || *t == '-' || *t == '+' || *t == ' ' || m == 0) bad = 1;
+                else { lay = (size_t)m; end = end2; }
+            }
+            if (bad || *end) {
+                printf("--known-piece takes N or N@M (piece N for an M-piece layout), not %s\n", argv[i]); return 1;
+            }
+            known_layout[nknown] = lay;
+            known_piece[nknown++] = v;
+        }
+        else if (!strcmp(argv[i], "--known-total") && i + 1 < argc) known_total = (size_t)atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--known-margin") && i + 1 < argc) known_margin = atoi(argv[++i]);
         else {
             // Reject rather than ignore, as the stock tool does: a dropped flag here means silent corruption.
             if (strcmp(argv[i], "--help") && strcmp(argv[i], "-h"))
@@ -285,11 +341,16 @@ int main(int argc, char** argv)
                 "  --verify-flush-mib N scratch written to push held pieces out of L2, 0 disables (default 4x L2)\n"
                 "  --allow-clean       exit 0 instead of 4 when no fault is found\n"
                 "  --ready-file PATH   write a marker once the quarantine is active\n"
-                "  --alert-cmd CMD     run CMD (sh -c) if a re-check finds the fault gone from the held pieces\n\n"
+                "  --alert-cmd CMD     run CMD (sh -c) if a re-check finds the fault gone from the held pieces\n"
+                "  --known-piece N     hold piece N even if the fault does not show this run (repeatable)\n"
+                "  --known-piece N@M   same, but only when exactly M pieces were allocated (one per layout seen)\n"
+                "  --known-total M     layout check for plain --known-piece N values\n"
+                "  --known-margin K    also hold K neighbours on each side of a known piece (default 1)\n\n"
                 "SIGUSR1 re-checks the quarantine now (fd mode: costs a CUDA context for about a second).\n\n"
                 "Exit codes: 0 active, 2 CUDA error, 3 insufficient VRAM,\n"
                 "            4 no fault found (NOT a pass), 5 too many bad pieces,\n"
-                "            6 no GPU with the --uuid given (nothing touched)\n");
+                "            6 no GPU with the --uuid given (nothing touched),\n"
+                "            7 known pieces given but the layout differs and nothing was found (retry)\n");
             return (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) ? 0 : 1;
         }
     }
@@ -435,6 +496,41 @@ int main(int argc, char** argv)
                "anything holding VRAM hides the region it occupies from this search.\n", cover * 100.0);
         return 3;
     }
+
+    // ---- known location: trust it only if the layout matches the boots it was measured in -------------------
+    unsigned char* known = (unsigned char*)calloc(np ? np : 1, 1);
+    if (!known) { printf("ABORT: host alloc failed\n"); return 2; }
+    int known_ok = 0, nknown_pieces = 0;
+    if (nknown > 0) {
+        // A known piece applies when its layout (N@M, else --known-total, else unchecked) matches this run.
+        int applies[KNOWN_MAX] = {0}, napplied = 0, checked = 0;
+        for (int k = 0; k < nknown; k++) {
+            size_t lay = known_layout[k] ? known_layout[k] : known_total;
+            if (lay) checked = 1;
+            if ((!lay || lay == np) && known_piece[k] < (long)np) { applies[k] = 1; napplied++; }
+        }
+        if (napplied == 0) {
+            printf("known pieces : NOT applied: this run allocated %zu pieces; the known location was measured with", np);
+            for (int k = 0; k < nknown; k++) {
+                size_t lay = known_layout[k] ? known_layout[k] : known_total;
+                printf("%s %zu", k ? "," : "", lay);
+            }
+            printf(".\n               Searching as normal; nothing found means exit 7 (layout mismatch, retry).\n");
+        } else {
+            known_ok = 1;
+            for (int k = 0; k < nknown; k++) {
+                if (!applies[k]) continue;
+                long lo = known_piece[k] - known_margin, hi = known_piece[k] + known_margin;
+                if (lo < 0) lo = 0;
+                for (long c = lo; c <= hi && c < (long)np; c++)
+                    if (!known[c]) { known[c] = 1; nknown_pieces++; }
+            }
+            printf("known pieces : %d held regardless of the search (", nknown_pieces);
+            for (int k = 0, first = 1; k < nknown; k++)
+                if (applies[k]) { printf("%s%ld", first ? "" : ", ", known_piece[k]); first = 0; }
+            printf(" +/- %d; layout %zu pieces%s)\n", known_margin, np, checked ? ", matches" : ", not checked");
+        }
+    }
     fflush(stdout);
 
     // ---- search ------------------------------------------------------------------------------------------------
@@ -520,9 +616,18 @@ int main(int argc, char** argv)
     printf("searched     : %u passes in %.2fs (%.0f ms per pass), stopped on %s\n",
            pass, searched, pass ? 1000.0 * searched / pass : 0.0, g_stop ? "signal" : why);
 
-    if (nseen == 0) {
+    int nseen_search = nseen;   // pieces that actually showed an error in this run's search
+    int outside = 0;            // known-location mode: errored pieces that are not among the known ones
+    if (known_ok)
+        for (size_t c = 0; c < np; c++) if (seen[c] && !known[c]) outside++;
+
+    if (nseen == 0 && !known_ok) {
         printf("\nNo fault found in %.0fs / %u passes. This is NOT a clean bill of health: nothing was\n"
                "quarantined, and a fault outside the allocated region cannot be seen at all.\n", searched, pass);
+        if (nknown > 0) {
+            printf("Known location not applied (layout mismatch, see above): exit 7 so systemd retries.\n");
+            return 7;
+        }
         if (!allow_clean) return 4;
         if (ready_file) {
             FILE* f = fopen(ready_file, "w");
@@ -530,9 +635,25 @@ int main(int argc, char** argv)
         }
         return 0;
     }
-    if (expect > 0 && nbad != expect)
+    if (known_ok) {
+        if (outside > 0) {
+            printf("<2>WARNING: the fault showed in %d piece(s) OUTSIDE the known location. Holding those too, but the\n"
+                   "<2>known-location assumption may no longer hold (driver update or a different boot layout?).\n",
+                   outside);
+            fflush(stdout);
+            if (alert_cmd) { int r = system(alert_cmd); (void)r; }
+        } else if (nseen_search > 0) {
+            printf("known pieces : fault reproduced inside the known location (%d confirmed)\n", nbad);
+        } else {
+            printf("known pieces : fault not reproduced in this short search (normal on a cold card); holding the\n"
+                   "               known location anyway\n");
+        }
+    } else if (expect > 0 && nbad != expect)
         printf("WARNING: expected %d confirmed piece(s), have %d (%d errored). Holding all of them.\n",
                expect, nbad, nseen);
+    if (known_ok)
+        for (size_t c = 0; c < np; c++)
+            if (known[c] && !seen[c]) { seen[c] = 1; nseen++; }
 
     // ---- release everything that never failed ------------------------------------------------------------------
     // As in the stock tool, anything that errored is held, confirmed or not.
@@ -580,11 +701,27 @@ int main(int argc, char** argv)
     size_t scr_elems = (flush_mib < 0) ? (size_t)prop.l2CacheSize : ((size_t)flush_mib << 20) / 4ULL;
     double t_verify = 0.0;
     unsigned int boot_errs = 0;
+    int boot_ran = 0;
+    int ever_reproduced = (nseen_search > 0);   // a later clean re-check only alarms once the fault has been seen
+    int boot_verify_rc = 0;
     if (hold_fd) {
         double tv = now_s();
-        int rc = fd_verify(dev, fds, nfd, gran, blocks, threads, scr_elems, verify_delay_ms, 8, &boot_errs);
+        int rc = fd_verify(dev, fds, nfd, gran, blocks, threads, scr_elems, verify_delay_ms, 8, &boot_errs, &boot_ran);
+        boot_verify_rc = rc;
         t_verify = now_s() - tv;
-        if (rc != 0 || boot_errs == 0) {
+        if (rc == 0 && boot_errs > 0) ever_reproduced = 1;
+        // The fd-hold self-test only means something if the fault reliably shows. In known-location mode it often
+        // doesn't: below ~64 C the fault is intermittent, and with the neighbouring pieces held (and written with
+        // the same pattern) it shows less often (2026-11-19 on the faulty card: 1 error in 8 passes with 3 pieces held
+        // vs 3-4 in 8 with 1 piece on every earlier boot). The known pieces are held either way and fd holding is
+        // proven on this driver, so keep the fd hold rather than falling back to context mode, whose 5-minute
+        // re-checks would then raise false alarms.
+        if ((rc != 0 || boot_errs == 0) && known_ok) {
+            printf("\nverify       : %s; the known pieces stay held by file descriptor\n",
+                   rc ? "could not run"
+                      : nseen_search ? "fault not caught in this short check (intermittent below ~64 C)"
+                                     : "fault not reproduced at start (normal on a cold card)");
+        } else if (rc != 0 || boot_errs == 0) {
             printf("\n<2>WARNING: the pieces held by file descriptor did not show the fault once the context was gone\n"
                    "(check %s, %u errors). Not trusting --hold fd on this driver; restarting with --hold context.\n",
                    rc ? "could not run" : "ran", boot_errs);
@@ -602,46 +739,66 @@ int main(int argc, char** argv)
     double t_total = now_s() - T0;
 
     printf("\n=== QUARANTINE ACTIVE (%s) ===\n", hold_fd ? "held by file descriptors, no CUDA context" : "context");
-    printf("held         : %.0f MiB in %d piece(s), %d confirmed\n", held / 1048576.0, nseen, nbad);
-    if (hold_fd)
+    printf("held         : %.0f MiB in %d piece(s), %d confirmed%s\n", held / 1048576.0, nseen, nbad,
+           known_ok ? " (known location)" : "");
+    if (hold_fd && boot_verify_rc == 0 && boot_errs > 0)
         printf("verified     : fault reproduced through the descriptors after the context was gone"
-               " (%u errors in 8 passes)\n", boot_errs);
+               " (seen on pass %d of up to 8)\n", boot_ran);
+    else if (hold_fd)
+        printf("verified     : not yet; send SIGUSR1 once the card is warm (>= 64 C) to confirm the known location\n");
     printf("timing       : ready %.2fs after start (init %.2f, alloc %.2f, search %.2f, release %.2f, verify %.2f;"
            " %s)\n", t_total, t_init, t_alloc, searched, t_release, t_verify,
            run_unmap ? "unmapped in runs" : "unmapped per piece");
+    // A known piece that never errored has no fault offset; report where the piece starts instead.
+    auto piece_off = [&](size_t c) -> unsigned long long {
+        return (h_idx[c] == NO_CAND) ? (unsigned long long)(c * gran) : (unsigned long long)((c * epp + h_idx[c]) * 4ULL);
+    };
+    auto piece_state = [&](size_t c) -> const char* {
+        if (isbad[c]) return known[c] ? "CONFIRMED (known)" : "CONFIRMED";
+        if (h_idx[c] == NO_CAND) return "known, not reproduced";
+        return known[c] ? "unconfirmed (known)" : "unconfirmed";
+    };
     printf("\n%-8s %-20s %-12s %-8s %-9s %s\n", "piece", "offset", "xor", "hits", "elsewhere", "state");
     for (size_t c = 0; c < np; c++) {
         if (!seen[c]) continue;
-        printf("%-8zu 0x%016llX  0x%08X   %-8u %-9u %s\n", c,
-               (unsigned long long)((c * epp + h_idx[c]) * 4ULL), h_xor[c], h_same[c], h_mism[c],
-               isbad[c] ? "CONFIRMED" : "unconfirmed");
+        printf("%-8zu 0x%016llX  0x%08X   %-8u %-9u %s\n", c, piece_off(c), h_xor[c], h_same[c], h_mism[c],
+               piece_state(c));
     }
 
     unsigned long long verify_passes = 0, verify_clean = 0;
-    const char* last_check = hold_fd ? "ok (at start)" : "none yet";
+    const char* last_check = (hold_fd && ever_reproduced) ? "ok (at start)"
+                           : (hold_fd ? "not reproduced at start" : "none yet");
     auto write_marker = [&]() {
         if (!ready_file) return;
         FILE* f = fopen(ready_file, "w");
         if (!f) { printf("WARNING: could not write ready marker %s\n", ready_file); return; }
         fprintf(f, "status=active\nuuid=%s\nhold=%s\npiece_mib=%.0f\nheld_mib=%.0f\n"
                    "confirmed_pieces=%d\nheld_pieces=%d\nexpected=%d\nready_s=%.2f\n"
-                   "verify_passes=%llu\nverify_clean=%llu\nlast_check=%s\n",
+                   "verify_passes=%llu\nverify_clean=%llu\nlast_check=%s\n"
+                   "known_location=%s\nknown_pieces=%d\nreproduced=%s\noutside_known=%d\n",
                 ustr, hold_fd ? "fd" : "context", gran / 1048576.0, held / 1048576.0,
-                nbad, nseen, expect, t_total, verify_passes, verify_clean, last_check);
+                nbad, nseen, expect, t_total, verify_passes, verify_clean, last_check,
+                known_ok ? "applied" : (nknown ? "not-applied" : "off"), nknown_pieces,
+                ever_reproduced ? "yes" : "not-yet", outside);
         for (size_t c = 0; c < np; c++)
             if (seen[c])
-                fprintf(f, "bad_offset=0x%llX xor=0x%08X hits=%u state=%s\n",
-                        (unsigned long long)((c * epp + h_idx[c]) * 4ULL), h_xor[c], h_same[c],
-                        isbad[c] ? "confirmed" : "unconfirmed");
+                fprintf(f, "piece=%zu bad_offset=0x%llX xor=0x%08X hits=%u state=%s\n",
+                        c, piece_off(c), h_xor[c], h_same[c], piece_state(c));
         fclose(f);
     };
     write_marker();
     if (ready_file) printf("ready marker : %s\n", ready_file);
     {
-        char st[200];
-        snprintf(st, sizeof(st), "READY=1\nSTATUS=%squarantine active: %.0f MiB in %d piece(s), %d confirmed, %s hold%s",
-                 (expect > 0 && (nbad != expect || nseen != expect)) ? "WARNING, not the expected fault count: " : "",
-                 held / 1048576.0, nseen, nbad, hold_fd ? "fd" : "context", hold_fd ? ", verified" : "");
+        char st[240];
+        if (known_ok)
+            snprintf(st, sizeof(st), "READY=1\nSTATUS=%squarantine active (known location): %.0f MiB in %d piece(s), %s, %s hold",
+                     outside ? "WARNING, fault also outside the known location: " : "",
+                     held / 1048576.0, nseen, ever_reproduced ? "fault reproduced" : "not reproduced yet (cold card)",
+                     hold_fd ? "fd" : "context");
+        else
+            snprintf(st, sizeof(st), "READY=1\nSTATUS=%squarantine active: %.0f MiB in %d piece(s), %d confirmed, %s hold%s",
+                     (expect > 0 && (nbad != expect || nseen != expect)) ? "WARNING, not the expected fault count: " : "",
+                     held / 1048576.0, nseen, nbad, hold_fd ? "fd" : "context", hold_fd ? ", verified" : "");
         sd_notify_msg(st);
     }
     if (!hold_fd && verify_every > 0)
@@ -672,15 +829,32 @@ int main(int argc, char** argv)
         if (hold_fd) {
             if (!forced) continue;
             unsigned int e = 0;
-            int rc = fd_verify(dev, fds, nfd, gran, blocks, threads, scr_elems, verify_delay_ms, 16, &e);
+            int ran = 0;
+            // Known-location mode: up to 128 passes instead of 16, because the fault shows in only about 1 pass in
+            // 8-14 with the neighbours held below ~64 C (16 passes missed it once on 2026-11-19). The check stops at
+            // the first error, so usually it is a dozen or so passes (~0.5 s); 128 (~4 s) only when nothing shows.
+            const int cpasses = known_ok ? 128 : 16;
+            int rc = fd_verify(dev, fds, nfd, gran, blocks, threads, scr_elems, verify_delay_ms, cpasses, &e, &ran);
             verify_passes++;
             if (rc) {
                 last_check = "could not run";
                 printf("[check] could not run (no room for a CUDA context?); try again when the card is less busy\n");
             } else if (e) {
                 last_check = "ok";
-                printf("[check] fault still inside the held pieces (%u errors in 16 passes)\n", e);
+                if (!ever_reproduced && known_ok)
+                    printf("[check] known location CONFIRMED: the fault reproduced inside the held pieces"
+                           " (seen on pass %d of up to %d)\n", ran, cpasses);
+                else
+                    printf("[check] fault still inside the held pieces (seen on pass %d of up to %d)\n", ran, cpasses);
+                ever_reproduced = 1;
                 sd_notify_msg("STATUS=quarantine active, fd hold, last re-check OK");
+            } else if (!ever_reproduced) {
+                // Never seen in this run: on a cold card that is expected and proves nothing either way.
+                last_check = "not reproduced (card cold?)";
+                verify_clean++;
+                printf("[check] fault not reproduced yet (normal while the card is cold; it fails steadily from about"
+                       " 64 C). Still holding.\n");
+                sd_notify_msg("STATUS=quarantine active, fd hold, fault not reproduced yet (re-check when warm)");
             } else {
                 last_check = "FAILED";
                 verify_clean++;
@@ -725,7 +899,12 @@ int main(int argc, char** argv)
         verify_passes++;
         if (total) {
             last_check = "ok";
+            ever_reproduced = 1;
             printf("[watchdog] fault still inside the held pieces (%u errors in %d passes)\n", total, vpasses);
+        } else if (!ever_reproduced) {
+            last_check = "not reproduced (card cold?)";
+            verify_clean++;
+            printf("[watchdog] fault not reproduced yet (normal while the card is cold). Still holding.\n");
         } else {
             last_check = "FAILED";
             verify_clean++;

@@ -2,28 +2,35 @@
 
 `vrampill2` is a variant of `vrampill` for a card whose fault you have already found and characterised. It
 holds the bad memory within about 3 seconds of starting, and in its file-descriptor mode the holder costs
-about 5 MiB of VRAM instead of about 140 MiB.
+5–9 MiB of VRAM instead of about 150 MiB. For a fault that hides on a cold card, known-location mode holds the
+known place even before the fault shows.
 
 It was written for one RTX 3090 with one leaky bit. The fault behaves differently from the temperature-gated
 fault the main README describes, so this page covers that case, the measurements, and two traps that affect any
 tool of this kind.
 
-## The case: a leaky bit that fails cold
+## The case: a leaky bit
 
 - **What fails:** one bit (bit 14) of one 32-bit word. When a 1 is stored there, it reads back as 0. It never
   goes the other way.
 - **memtest_vulkan:** errors at the same address in every 2.5-minute run, from the first pass, in about 50% of
   passes (random data puts a 1 in that bit about half the time).
 - **What makes no difference:**
-  - temperature (cold or warm);
   - memory clock (stock or overclocked);
   - power limit (every setting tried).
-- **Retention:** it is a retention fault. Read back immediately, the cell passes. Read back 30 ms or more later,
-  it fails every time.
+- **Temperature:** it fails cold and warm, but how often depends on temperature. A first version of this page
+  said it made no difference; later runs showed otherwise:
+  - right after a full power-off it has hidden from a 3 s search;
+  - at 39 °C, a re-check of the held pieces first saw it on pass 103 of 128;
+  - at 51–57 °C it fails on every pass that stores a 1 there (see the watchdog test below).
+- **Retention:** it is a retention fault. Read back immediately, the cell passes. Read back 30 ms or more later
+  on a warm card, it fails on every pass that stores a 1 there.
 
 If memtest_vulkan reports the same address in every run, from the first minutes, with a single bit in the xor,
 you probably have this kind of fault. If yours only appears after minutes of heavy load, it is the
 temperature-gated kind: run the stock search first, with its long quiet period, before reaching for `--expect`.
+If yours is like this one, found quickly on a warm card but sometimes not on a cold one, see known-location mode
+below.
 
 ## Results on that card
 
@@ -32,9 +39,15 @@ RTX 3090 on Linux, driver 595.99.02, CUDA 13.0.
 |                               | `vrampill`                                   | `vrampill2 --expect 1 --hold fd` |
 |-------------------------------|----------------------------------------------|----------------------------------|
 | Time until the quarantine holds | ~3.5 min at the defaults (31 s with `--quiet-seconds 30`) | ~3 s, including a self-check |
-| VRAM the holder costs (nvidia-smi) | 142 MiB                               | ~5 MiB                           |
+| VRAM the holder costs (nvidia-smi, whole card) | 151 MiB (the process: 142 MiB) | 5 MiB with 1 piece held, 9 MiB with 3 |
 | Size of the held piece        | 8 MiB                                        | 2 MiB                            |
 | Share of VRAM searched        | 96.7%                                        | 99.2%                            |
+
+The VRAM row is `nvidia-smi --query-gpu=memory.used` against the same card empty. Persistence mode alone shifts
+this card's reading by about 13 MiB, so the 3-piece and `vrampill` figures were measured back to back with it on
+throughout (empty 15 MiB, `vrampill` 166 MiB, `vrampill2` with 3 pieces 24 MiB). The 1-piece figure is an earlier
+reading (13 MiB against 8 MiB idle). Three pieces is what known-location mode holds: the known piece and one
+neighbour on each side.
 
 The ~3 s breaks down as:
 
@@ -65,11 +78,24 @@ How the hold was checked:
     polarity fails at least twice in the first four passes.
   - If more pieces fail than expected, the stock quiet-period rule takes over.
   - `--find-seconds` is still a hard ceiling.
+- **Known-location mode (`--known-piece N@M`).** For a fault that is found quickly on a warm card but may not
+  show in a short search on a cold one (after a power-off), which would leave the card unprotected:
+  - `--known-piece N@M` holds piece N, plus `--known-margin` neighbours on each side (default 1), whenever this
+    run allocated exactly M pieces, whether or not the fault shows. Allocation is one `cuMemCreate` per piece, in
+    order, so on an otherwise empty card the same layout puts the same physical memory behind each piece index.
+  - The layout depends on what else holds memory on the card. A fresh boot and a running system differ by a few
+    pieces (persistence mode alone holds ~13 MiB). Give one `--known-piece` per layout seen; only the one that
+    matches this run is used.
+  - No layout matches and the search finds nothing: exit 7 (systemd retries), never a guess. A fault outside the
+    known pieces is held too, with a warning, since it means the layout assumption no longer holds.
+  - A known piece that hasn't shown the fault yet is expected on a cold card: it is logged, not treated as a
+    failed self-check. Send `SIGUSR1` once the card is warm to confirm the known location.
+  - `SIGUSR1` re-checks stop at the first error (at most 128 passes, ~4 s).
 - **`--dwell-ms` (default 50).** The search waits this long between filling the card and checking it. See the
   traps below.
 - **`--hold fd`.** Exports the bad pieces as POSIX file descriptors, then releases everything else and destroys
-  the CUDA context. The descriptors alone keep the pieces allocated: nvidia-smi showed the card at 13 MiB against
-  8 MiB idle, and memtest_vulkan stayed clean.
+  the CUDA context. The descriptors alone keep the pieces allocated (the process no longer appears in nvidia-smi;
+  the card's total rises by the held memory plus about 3 MiB, see above), and memtest_vulkan stayed clean.
   - CUDA documents this: an allocation is freed only when all mappings and all references to its handle,
     "including its shareable counterparts", are released.
   - It is still driver behaviour, so before reporting ready the program checks it: it re-opens the pieces through
@@ -142,6 +168,21 @@ waits about one pass (~31 ms on a 3090) between write and read. That is right at
 **The `vrampill2` watchdog avoids both.** It pushes the held pieces out of L2 with a scratch buffer of 4x
 `l2CacheSize`, then waits `--verify-delay-ms` (default 30) before reading.
 
+### The same fix in `vrampill`
+
+Upstream PR #9 adds this to `vrampill` as two opt-in flags, `--verify-flush-mib` and `--verify-delay-ms`. Tested
+on this card with `--verify-every 5 --verify-iters 200`, each run after a fresh search that found the cell within
+5 s:
+
+| Watchdog flags                               | Checks that reproduced | Errors per check (of 200 passes) | GPU temp |
+|----------------------------------------------|------------------------|----------------------------------|----------|
+| off                                          | 0 of 12                | 0                                | 47–49 °C |
+| `--verify-flush-mib -1 --verify-delay-ms 30` | 14 of 14               | 82–87                            | 56–57 °C |
+| `--verify-flush-mib -1 --verify-delay-ms 50` | 8 of 8                 | 80–87                            | 51–54 °C |
+
+About 85 of 200 passes fail: roughly the share of patterns that store a 1 in that bit. 30 ms is enough here; 50 ms
+only lengthens each check (about 7 s vs 12 s per cycle). The flush buffer costs 24 MiB on a 3090.
+
 ## Usage
 
 ```bash
@@ -153,6 +194,13 @@ sudo ./vrampill --quiet-seconds 600
 # Once you know the card has exactly one bad piece:
 sudo ./vrampill2 --uuid GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx --expect 1 --hold fd \
      --ready-file /run/vrampill2.ready
+
+# A fault that may hide on a cold card: first find where it is, on a warm card nothing else uses
+# (note the piece number in the table and the "allocated ... in M pieces" line), then hold that place:
+sudo ./vrampill2 --uuid GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx --find-seconds 300
+sudo ./vrampill2 --uuid GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx --expect 1 --find-seconds 3 --hold fd \
+     --known-piece N1@M1 --known-piece N2@M2 --ready-file /run/vrampill2.ready
+# (N1@M1 from a boot where the search found it, N2@M2 from a running system; one is enough to start with)
 
 # Re-check a running holder (fd mode: costs a CUDA context for about a second):
 sudo kill -USR1 $(pgrep -x vrampill2)
@@ -167,9 +215,11 @@ on the card:
 
 - **Ordering:** it runs before `systemd-user-sessions.service`. That covers logins, the display manager, and
   user services started by lingering (`loginctl enable-linger`), which start at boot, not at login. It also runs
-  before `docker.service`.
+  before `docker.service`. With known-location mode, also order it before anything that turns on persistence mode
+  or otherwise puts memory on the card at boot: that changes the layout.
 - **Bounded boot cost:** each attempt is capped by `--find-seconds 3`, and the fault normally confirms in under a
-  second. The worst case is the fault not being found (exit 4, fails closed): 3 attempts, about 20 s.
+  second. The worst case is the fault not being found (exit 4, fails closed): 3 attempts, about 20 s. In
+  known-location mode a cold card is not a failure: the known pieces are held and the unit is ready in 6–13 s.
 - **Card removed:** a missing card exits 6 in about 0.1 s and the unit goes inactive without an error.
 - **Alerts and resume:** `vrampill2-alert` / `vrampill2-alert.service` and `vrampill2-resume.service` are in the
   same folder.
@@ -177,6 +227,8 @@ on the card:
 ## Caveats
 
 - **One card, one cell, one driver version.**
+- **Known-location mode trusts that the layout repeats.** It checks the piece count, and a fault anywhere else is
+  still held, but a driver update could change the layout: watch the first warm re-check after one.
 - **`--expect` is only for a fault you have already characterised.** A first diagnosis should use the stock
   search with a long quiet period.
 - **About 0.8% of the card is not searched:** the program's own context and a small reserve. A fault there is not

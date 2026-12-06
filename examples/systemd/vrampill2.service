@@ -16,6 +16,11 @@
 # Ordered before logins, the display manager, lingering user services (they start under user@.service, which
 # runs after systemd-user-sessions) and Docker. Each attempt is capped by --find-seconds; the worst case, the
 # fault not found at all (exit 4, fails closed), is 3 attempts in about 25 s.
+#
+# A fault that can hide on a cold card: add --known-piece N@M (one per layout seen, see docs/vrampill2.md) to
+# ExecStart. The known pieces are then held even when the short search doesn't see the fault, and a layout that
+# matches none of them with nothing found exits 7 (retried). Also add to Before= any service that turns on
+# persistence mode or otherwise puts memory on this card at boot, since that changes the layout.
 [Unit]
 Description=vrampill2: quarantine known-bad VRAM
 Before=systemd-user-sessions.service display-manager.service docker.service
@@ -32,7 +37,7 @@ Restart=on-failure
 RestartSec=2
 SuccessExitStatus=6
 RestartPreventExitStatus=3
-TimeoutStartSec=20
+TimeoutStartSec=30
 # If the holder died, the bad piece would go back to the pool; keep the OOM killer off this small process.
 OOMScoreAdjust=-900
 
